@@ -77,6 +77,21 @@ class TeachingUnit(BaseModel):
     gotchas: list[str]
 
 
+class DiagramOut(BaseModel):
+    mermaid: str = Field(description="Mermaid flowchart source, starting with 'flowchart TD'")
+
+
+class QuizItem(BaseModel):
+    question: str
+    options: list[str] = Field(description="exactly 4 options")
+    answer_index: int = Field(description="0-based index of the correct option")
+    explanation: str
+
+
+class Quiz(BaseModel):
+    questions: list[QuizItem]
+
+
 @dataclass
 class Section:
     """One assembled equation<->code<->intuition block for the renderer."""
@@ -180,11 +195,92 @@ def explain(eq: Equation, al: Alignment) -> TeachingUnit:
     return resp.parsed_output
 
 
+def _spans_block(sections: list[dict]) -> str:
+    parts = []
+    for s in sections:
+        eq, al, tu = s["equation"], s["alignment"], s["teaching"]
+        parts.append(
+            f"[{eq['id']}] {eq['latex']}\n"
+            f"  code ({al['code_name']}):\n    " + al["code_span"].replace("\n", "\n    ") +
+            f"\n  plain: {tu['plain']}"
+        )
+    return "\n\n".join(parts)
+
+
+def diagram(paper_name: str, sections: list[dict]) -> str:
+    resp = _client().messages.parse(
+        model=MODEL_REASON,
+        max_tokens=2000,
+        thinking={"type": "adaptive"},
+        system=prompts.DIAGRAM_SYSTEM,
+        messages=[{"role": "user", "content": prompts.DIAGRAM_USER_TEMPLATE.format(
+            paper_name=paper_name, spans_block=_spans_block(sections))}],
+        output_format=DiagramOut,
+    )
+    return resp.parsed_output.mermaid
+
+
+def quiz(paper_name: str, sections: list[dict]) -> list[dict]:
+    resp = _client().messages.parse(
+        model=MODEL_REASON,
+        max_tokens=4000,
+        thinking={"type": "adaptive"},
+        system=prompts.QUIZ_SYSTEM,
+        messages=[{"role": "user", "content": prompts.QUIZ_USER_TEMPLATE.format(
+            paper_name=paper_name, spans_block=_spans_block(sections))}],
+        output_format=Quiz,
+    )
+    return [q.model_dump() for q in resp.parsed_output.questions]
+
+
 # ---------------------------------------------------------------------------
 # Stage 4 — assemble
 # ---------------------------------------------------------------------------
 
+def _noop(_msg: str) -> None:
+    pass
+
+
+def assemble(
+    equations: list[Equation], code: list[CodeUnit], *,
+    paper_name: str, repo_name: str, progress=_noop,
+) -> dict:
+    """Shared stages 2-4: align -> explain -> diagram + quiz -> doc."""
+    progress(f"aligning {len(equations)} equations against {len(code)} code units")
+    al = align(equations, code, paper_name=paper_name, repo_name=repo_name)
+
+    eq_by_id = {e.id: e for e in equations}
+    sections = []
+    for i, a in enumerate(al.alignments, 1):
+        eq = eq_by_id.get(a.equation_id)
+        if eq is None:
+            continue
+        progress(f"explaining {a.equation_id} ({i}/{len(al.alignments)})")
+        tu = explain(eq, a)
+        sections.append({
+            "equation": {"id": eq.id, "latex": eq.latex, "context": eq.context},
+            "alignment": a.model_dump(),
+            "teaching": tu.model_dump(),
+        })
+
+    doc = {"paper": paper_name, "repo": repo_name, "sections": sections}
+    if sections:
+        progress("drawing data-flow diagram")
+        try:
+            doc["diagram"] = diagram(paper_name, sections)
+        except Exception as e:  # a bad diagram shouldn't sink the whole run
+            progress(f"diagram skipped ({e})")
+        progress("writing quiz")
+        try:
+            doc["quiz"] = quiz(paper_name, sections)
+        except Exception as e:
+            progress(f"quiz skipped ({e})")
+    progress("done")
+    return doc
+
+
 def build(fixture_dir: Path, *, paper_name: str, repo_name: str, dry_run: bool) -> dict:
+    """Local-fixture path (paper.tex + *.py in one dir)."""
     tex = (fixture_dir / "paper.tex").read_text()
     equations = extract_equations(tex)
 
@@ -202,37 +298,49 @@ def build(fixture_dir: Path, *, paper_name: str, repo_name: str, dry_run: bool) 
             print(f"  code {c.name} ({c.location})")
         return {}
 
-    al = align(equations, code, paper_name=paper_name, repo_name=repo_name)
-    eq_by_id = {e.id: e for e in equations}
-    sections = []
-    for a in al.alignments:
-        eq = eq_by_id.get(a.equation_id)
-        if eq is None:
-            continue
-        tu = explain(eq, a)
-        sections.append({
-            "equation": {"id": eq.id, "latex": eq.latex, "context": eq.context},
-            "alignment": a.model_dump(),
-            "teaching": tu.model_dump(),
-        })
+    return assemble(equations, code, paper_name=paper_name, repo_name=repo_name, progress=print)
 
-    return {
-        "paper": paper_name,
-        "repo": repo_name,
-        "sections": sections,
-    }
+
+def build_from_sources(
+    arxiv: str, repo_url: str, *, subdir: str | None = None, k: int = 6, progress=_noop,
+) -> dict:
+    """Full v1 path: arXiv id/URL + GitHub repo -> interactive doc."""
+    import ingest  # lazy to avoid an import cycle (ingest imports this module)
+
+    progress(f"fetching paper {arxiv}")
+    paper = ingest.fetch_arxiv(arxiv)
+    progress(f"paper: {paper.title!r} — {len(paper.equations)} equations ({paper.source})")
+
+    progress(f"cloning {repo_url}")
+    units = ingest.fetch_github(repo_url, subdir=subdir)
+    progress(f"repo: {len(units)} code units; selecting top {k}")
+    selected = ingest.select_modules(paper.equations, units, paper_title=paper.title, k=k)
+    progress("selected: " + ", ".join(u.name for u in selected))
+
+    repo_name = repo_url.rstrip("/").split("/")[-1].removesuffix(".git")
+    return assemble(paper.equations, selected, paper_name=paper.title, repo_name=repo_name, progress=progress)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("fixture_dir", type=Path, help="dir with paper.tex + *.py")
+    ap.add_argument("fixture_dir", type=Path, nargs="?", help="dir with paper.tex + *.py (local mode)")
+    ap.add_argument("--arxiv", help="arXiv id or URL (source mode; needs --repo)")
+    ap.add_argument("--repo", help="GitHub repo URL (source mode)")
+    ap.add_argument("--subdir", help="only look under this repo subdir")
+    ap.add_argument("-k", type=int, default=6, help="number of code units to select from the repo")
     ap.add_argument("--paper-name", default="Unknown paper")
     ap.add_argument("--repo-name", default="reference implementation")
-    ap.add_argument("--dry-run", action="store_true", help="extract only; no API calls")
+    ap.add_argument("--dry-run", action="store_true", help="local mode: extract only; no API calls")
     ap.add_argument("-o", "--out", type=Path, default=Path("output.json"))
     args = ap.parse_args()
 
-    doc = build(args.fixture_dir, paper_name=args.paper_name, repo_name=args.repo_name, dry_run=args.dry_run)
+    if args.arxiv and args.repo:
+        doc = build_from_sources(args.arxiv, args.repo, subdir=args.subdir, k=args.k, progress=print)
+    elif args.fixture_dir:
+        doc = build(args.fixture_dir, paper_name=args.paper_name, repo_name=args.repo_name, dry_run=args.dry_run)
+    else:
+        ap.error("give a fixture dir, or --arxiv and --repo")
+
     if doc:
         args.out.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
         print(f"wrote {args.out} ({len(doc['sections'])} sections)")

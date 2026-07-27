@@ -2,6 +2,53 @@
   "paper": "Attention Is All You Need",
   "repo": "minGPT",
   "_note": "Hand-authored target output. This is the quality bar the pipeline's align+explain prompts are tuned to reproduce. Regenerate with pipeline.py and diff against this.",
+  "diagram": "flowchart TD\n  X[\"x — token embeddings (B,T,C)\"] --> QKV[\"c_attn: fused W^Q,W^K,W^V\"]\n  QKV --> Q[\"Q (B,nh,T,hs)\"]\n  QKV --> K[\"K (B,nh,T,hs)\"]\n  QKV --> V[\"V (B,nh,T,hs)\"]\n  Q --> S[\"scores = QKᵀ/√dₖ  (eq:attention)\"]\n  K --> S\n  S --> M[\"causal mask: future → -inf\"]\n  M --> A[\"softmax over keys\"]\n  A --> W[\"weighted sum · V\"]\n  V --> W\n  W --> H[\"concat heads (eq:multihead)\"]\n  H --> O[\"c_proj: W^O\"]\n  O --> Y[\"y (B,T,C)\"]",
+  "quiz": [
+    {
+      "question": "You want to turn this GPT-style attention into a bidirectional (BERT-style) encoder. Which single line do you remove?",
+      "options": [
+        "att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float(\"-inf\"))",
+        "att = F.softmax(att, dim=-1)",
+        "att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))",
+        "y = att @ v"
+      ],
+      "answer_index": 0,
+      "explanation": "The masked_fill line is the causal mask (future positions → -inf → 0 weight). Removing it lets every token attend to every other token, i.e. bidirectional attention."
+    },
+    {
+      "question": "A teammate changes softmax to dim=-2 and training quietly gets worse. Why?",
+      "options": [
+        "Weights would then sum to 1 over the query axis instead of the key axis, so each token's attention no longer normalizes correctly",
+        "dim=-2 is a syntax error and won't run",
+        "It doubles memory usage",
+        "It disables the causal mask"
+      ],
+      "answer_index": 0,
+      "explanation": "softmax must normalize over the key axis (dim=-1) so each query's weights over all keys sum to 1; dim=-2 normalizes the wrong axis and still runs, making it a silent bug."
+    },
+    {
+      "question": "Why does the code divide by √dₖ (k.size(-1)) before softmax?",
+      "options": [
+        "For large dₖ the dot products grow large, saturating softmax into tiny-gradient regions; scaling keeps it well-conditioned",
+        "To make the output the right shape",
+        "To apply the causal mask",
+        "It is required for the matrices to be multipliable"
+      ],
+      "answer_index": 0,
+      "explanation": "The paper adds 1/√dₖ specifically so large-magnitude dot products don't push softmax into saturation where gradients vanish."
+    },
+    {
+      "question": "The paper writes three projections W^Q, W^K, W^V, but the code has one Linear `c_attn` of width 3·n_embd. What's going on?",
+      "options": [
+        "The three projections are fused into one matmul, then split — mathematically identical, faster in practice",
+        "The code is missing two projections and is buggy",
+        "c_attn is the output projection W^O",
+        "It only works because n_head is 1"
+      ],
+      "answer_index": 0,
+      "explanation": "`c_attn(x).split(n_embd, dim=2)` computes all three projections in one Linear and slices them apart — a standard performance trick, not a divergence from the math."
+    }
+  ],
   "sections": [
     {
       "equation": {

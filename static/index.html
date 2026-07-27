@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>paper2plain</title>
+<style>
+ :root{--line:#e5e2dc;--accent:#c9772f;--warm:#faf9f7}
+ body{font:16px/1.6 -apple-system,Segoe UI,Roboto,sans-serif;margin:0;color:#1a1a1a;background:var(--warm)}
+ .wrap{max-width:680px;margin:0 auto;padding:3rem 1.5rem}
+ h1{font-size:1.8rem;margin:0 0 .3rem} .sub{color:#777;margin:0 0 2rem}
+ label{display:block;font-size:.8rem;letter-spacing:.04em;text-transform:uppercase;color:#999;margin:1rem 0 .3rem}
+ input{width:100%;box-sizing:border-box;padding:.7rem .9rem;border:1px solid var(--line);border-radius:8px;font:inherit;background:#fff}
+ .row{display:flex;gap:1rem} .row>div{flex:1}
+ button{margin-top:1.6rem;padding:.75rem 1.6rem;border:0;border-radius:8px;background:var(--accent);color:#fff;
+   font:inherit;font-weight:600;cursor:pointer} button:disabled{opacity:.5;cursor:default}
+ .log{margin-top:2rem;background:#fff;border:1px solid var(--line);border-radius:8px;padding:1rem 1.2rem;
+   font:13px/1.7 ui-monospace,Menlo,monospace;color:#444;display:none;white-space:pre-wrap}
+ .log.on{display:block} .log .cur{color:var(--accent)}
+ .done{margin-top:1.2rem;display:none} .done.on{display:block}
+ .done a{color:var(--accent);font-weight:600}
+ .hint{font-size:.8rem;color:#aaa;margin-top:.3rem}
+</style></head><body>
+<div class="wrap">
+ <h1>paper2plain</h1>
+ <p class="sub">A paper + its code → a plain-language walkthrough: equation ⇄ code ⇄ intuition.</p>
+
+ <label>arXiv link or id</label>
+ <input id="arxiv" placeholder="https://arxiv.org/abs/1706.03762  or  1706.03762">
+ <div class="row">
+   <div><label>GitHub repo URL</label>
+     <input id="repo" placeholder="https://github.com/karpathy/minGPT"></div>
+   <div><label>subdir (optional)</label>
+     <input id="subdir" placeholder="mingpt"></div>
+ </div>
+ <p class="hint">Tip: point subdir at the folder with the model code so selection stays focused.</p>
+ <button id="go">Build walkthrough</button>
+
+ <div class="log" id="log"></div>
+ <div class="done" id="done">✓ Done — <a id="view" href="#" target="_blank">open the interactive walkthrough →</a></div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+$("go").addEventListener("click",async()=>{
+  const arxiv=$("arxiv").value.trim(), repo=$("repo").value.trim();
+  if(!arxiv||!repo){alert("Need both an arXiv link and a repo URL.");return;}
+  $("go").disabled=true; $("done").classList.remove("on");
+  const log=$("log"); log.classList.add("on"); log.textContent="submitting…";
+
+  const r=await fetch("/api/jobs",{method:"POST",headers:{"content-type":"application/json"},
+    body:JSON.stringify({arxiv,repo,subdir:$("subdir").value.trim()||null})});
+  const {job_id}=await r.json();
+
+  const poll=setInterval(async()=>{
+    const s=await (await fetch("/api/jobs/"+job_id)).json();
+    log.innerHTML=s.log.map((l,i)=>i===s.log.length-1?'<span class="cur">'+esc(l)+'</span>':esc(l)).join("\n");
+    if(s.status==="done"){clearInterval(poll); $("go").disabled=false;
+      $("view").href="/api/jobs/"+job_id+"/view"; $("done").classList.add("on");}
+    if(s.status==="error"){clearInterval(poll); $("go").disabled=false;}
+  },1200);
+});
+function esc(s){return s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
+</script>
+</body></html>

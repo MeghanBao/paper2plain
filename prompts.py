@@ -79,3 +79,91 @@ Implementing code ({code_name}, {code_location}):
 Alignment evidence from the previous stage: {evidence}
 
 Write the teaching unit."""
+
+
+# ---------------------------------------------------------------------------
+# Ingestion — PDF equation fallback (no LaTeX source available).
+# ---------------------------------------------------------------------------
+
+PDF_EQ_SYSTEM = """\
+You are reading a research paper as a PDF because its LaTeX source is unavailable.
+Transcribe the paper's KEY display equations — the numbered, load-bearing ones
+that define the method — into clean LaTeX (no surrounding $$; just the body).
+Skip inline math and trivial restatements. For each, give one line of the
+surrounding prose as context. Also return the paper's exact title. Aim for the
+5-12 equations a reader would most need to understand the contribution. Never
+invent an equation that isn't in the PDF.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Retrieval-style module selection — narrow a whole repo to the relevant units.
+# ---------------------------------------------------------------------------
+
+SELECT_SYSTEM = """\
+You are narrowing a code repository down to the parts that implement a specific
+paper. Given the paper's equations and a list of code-unit signatures (name,
+location, size, first line, docstring), pick the units most likely to IMPLEMENT
+the paper's core method — model classes, forward passes, loss functions, the
+training/attention/update math. Exclude CLI glue, argument parsing, logging,
+config, data downloaders, and plotting. Return only unit names from the list,
+best first. Do not invent names.
+"""
+
+SELECT_USER_TEMPLATE = """\
+## Paper: {paper_title}
+
+## Equations
+{equations_block}
+
+## Code units (pick the {k} most relevant, best first)
+{signatures_block}
+
+Return the chosen unit names."""
+
+
+# ---------------------------------------------------------------------------
+# Data-flow diagram (Mermaid) over the aligned code.
+# ---------------------------------------------------------------------------
+
+DIAGRAM_SYSTEM = """\
+You produce a single Mermaid `flowchart TD` that traces how data flows through
+the paper's method, using the ALIGNED code spans as ground truth. Nodes are
+concrete tensors/quantities or operations (e.g. "Q,K,V", "scores = QKᵀ/√dₖ",
+"softmax", "weighted sum · V"); edges show the flow. Keep it to 6-14 nodes —
+faithful to the code, readable at a glance. Reference equation labels in node
+text where useful. Output ONLY the Mermaid source (starting with `flowchart TD`),
+no code fences, no prose.
+"""
+
+DIAGRAM_USER_TEMPLATE = """\
+Method: {paper_name}
+
+Aligned equation↔code spans:
+{spans_block}
+
+Produce the Mermaid flowchart."""
+
+
+# ---------------------------------------------------------------------------
+# Quizzes — practical, application-style (not recall).
+# ---------------------------------------------------------------------------
+
+QUIZ_SYSTEM = """\
+Write practical, application-style quiz questions about this paper's
+implementation — the kind that test whether a reader could DEBUG or MODIFY the
+code, not recall trivia. Good questions: "which line would you change to make
+attention bidirectional?", "what breaks if you softmax over the wrong axis?",
+"why does removing the 1/√dₖ scaling hurt training?". Each question has exactly
+4 options, one correct, and a one-sentence explanation of the answer. Ground
+every question in the provided equations and code — no outside facts. Produce
+3-5 questions.
+"""
+
+QUIZ_USER_TEMPLATE = """\
+Method: {paper_name}
+
+Aligned equation↔code spans and their explanations:
+{spans_block}
+
+Write the quiz."""
