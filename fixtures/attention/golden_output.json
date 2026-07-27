@@ -1,0 +1,65 @@
+{
+  "paper": "Attention Is All You Need",
+  "repo": "minGPT",
+  "_note": "Hand-authored target output. This is the quality bar the pipeline's align+explain prompts are tuned to reproduce. Regenerate with pipeline.py and diff against this.",
+  "sections": [
+    {
+      "equation": {
+        "id": "eq:attention",
+        "latex": "\\mathrm{Attention}(Q, K, V) = \\mathrm{softmax}\\!\\left(\\frac{QK^{T}}{\\sqrt{d_k}}\\right) V",
+        "context": "We compute the dot products of the query with all keys, divide each by sqrt(d_k), and apply a softmax function to obtain the weights on the values."
+      },
+      "alignment": {
+        "equation_id": "eq:attention",
+        "code_name": "CausalSelfAttention.forward",
+        "code_span": "att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))\natt = att.masked_fill(self.bias[:, :, :T, :T] == 0, float(\"-inf\"))\natt = F.softmax(att, dim=-1)\ny = att @ v",
+        "confidence": 0.97,
+        "evidence": "Line-for-line match: `q @ k.transpose(-2,-1)` is QK^T; `* 1/math.sqrt(k.size(-1))` is the 1/sqrt(d_k) scaling (k.size(-1) is the head dim d_k); `F.softmax(..., dim=-1)` is the softmax; `att @ v` is the final multiply by V. The only addition not in the equation is the causal mask line."
+      },
+      "teaching": {
+        "plain": "Each token asks a question (its query row of Q) against every token's key (K), and the dot product QK^T scores how relevant every other token is. Those scores are turned into probabilities with softmax, then used as weights to average the value vectors (V). So the output for a token is a relevance-weighted blend of the whole sequence's values — that is the entire mechanism the paper's one line describes.",
+        "analogy": "It's a soft database lookup: the query is your search, each key is a row's index, softmax turns the match scores into 'how much of my attention this row deserves', and you retrieve a weighted mix of the rows' values instead of a single hard hit.",
+        "symbol_map": [
+          {"symbol": "Q", "code_name": "q", "meaning": "queries, one row per token (B, nh, T, hs)"},
+          {"symbol": "K", "code_name": "k", "meaning": "keys, one row per token; k.transpose(-2,-1) gives K^T"},
+          {"symbol": "V", "code_name": "v", "meaning": "values that get averaged by the attention weights"},
+          {"symbol": "d_k", "code_name": "k.size(-1)", "meaning": "per-head dimension; sqrt(d_k) is the scaling denominator"},
+          {"symbol": "softmax", "code_name": "F.softmax(att, dim=-1)", "meaning": "normalizes each query's scores over the key axis so weights sum to 1"}
+        ],
+        "gotchas": [
+          "The 1/sqrt(d_k) scaling isn't cosmetic: without it, for large d_k the dot products grow big, softmax saturates, and gradients vanish. The paper adds this term specifically to keep the softmax in a well-conditioned region.",
+          "`masked_fill(... == 0, -inf)` before softmax is the causal mask — it's in the code but NOT in Eq. (1). Setting future positions to -inf makes their softmax weight exactly 0, so a token can't attend to tokens after it. This is what makes it a *causal* (GPT-style) attention rather than the bidirectional attention of the equation.",
+          "softmax is over dim=-1 (the key axis), not dim=-2. Get this axis wrong and each token's weights won't sum to 1 — a silent bug that still runs and trains poorly."
+        ]
+      }
+    },
+    {
+      "equation": {
+        "id": "eq:multihead",
+        "latex": "\\mathrm{MultiHead}(Q, K, V) = \\mathrm{Concat}(\\mathrm{head}_1, \\ldots, \\mathrm{head}_h) W^{O}",
+        "context": "we found it beneficial to linearly project the queries, keys and values h times with different, learned linear projections."
+      },
+      "alignment": {
+        "equation_id": "eq:multihead",
+        "code_name": "CausalSelfAttention.forward",
+        "code_span": "q, k, v = self.c_attn(x).split(self.n_embd, dim=2)\nk = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)\nq = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)\nv = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)\ny = y.transpose(1, 2).contiguous().view(B, T, C)\ny = self.c_proj(y)",
+        "confidence": 0.9,
+        "evidence": "`view(..., self.n_head, C // self.n_head)` splits the embedding into h heads (the Concat/head_i structure, run in parallel as a tensor axis). `c_attn` is the fused W^Q/W^K/W^V projection (3*n_embd, then split). The final `transpose+view` re-concatenates heads and `c_proj` is W^O. Confidence < 1 because the projections are fused/reshaped rather than written as separate head_i loops, so the match is structural, not textual."
+      },
+      "teaching": {
+        "plain": "Instead of one attention over the full embedding, the code slices each token's vector into `n_head` smaller vectors and runs attention on each slice independently, so different heads can specialize (one tracks syntax, another long-range references). The per-head outputs are concatenated back into a full-width vector and passed through one more linear layer (W^O) to mix them. The paper writes this as Concat(head_1..head_h)W^O; the code does the same thing with a reshape instead of a Python loop.",
+        "analogy": "Like sending the same question to several specialists at once, each looking at a different facet, then handing all their answers to an editor (W^O) who combines them into one response.",
+        "symbol_map": [
+          {"symbol": "h", "code_name": "self.n_head", "meaning": "number of attention heads run in parallel"},
+          {"symbol": "head_i", "code_name": "the nh axis after .view(..., n_head, ...)", "meaning": "one head = attention on a C//n_head-dim slice"},
+          {"symbol": "Concat", "code_name": "y.transpose(1,2).view(B, T, C)", "meaning": "glues per-head outputs back side by side"},
+          {"symbol": "W^O", "code_name": "self.c_proj", "meaning": "output projection mixing the concatenated heads"}
+        ],
+        "gotchas": [
+          "The three separate projections W^Q, W^K, W^V from the paper are fused into ONE Linear (`c_attn`, width 3*n_embd) and split afterward — a common performance trick that makes the code look different from the equation while being mathematically identical.",
+          "Multi-head is 'free' in compute here: it's the same tensor reshaped, not a loop over heads. `C // self.n_head` must divide evenly (asserted in __init__) or the reshape corrupts the head boundaries."
+        ]
+      }
+    }
+  ]
+}
